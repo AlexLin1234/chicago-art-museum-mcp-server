@@ -4,17 +4,21 @@ Art Institute of Chicago MCP Server
 
 Provides access to the Art Institute of Chicago's public API for artworks,
 artists, exhibitions, galleries, and more.
+
+Built on the MCP Python SDK v2 (``mcp.server.MCPServer``).
 """
 
-import asyncio
 import logging
-from typing import Any, Optional
-from urllib.parse import urlencode
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Annotated, Any
 
-import httpx
-from mcp.server import Server
-from mcp.types import Tool, TextContent, ImageContent, EmbeddedResource
-import mcp.server.stdio
+import httpx2
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -24,9 +28,10 @@ logger = logging.getLogger("aic-mcp-server")
 BASE_URL = "https://api.artic.edu/api/v1"
 DEFAULT_TIMEOUT = 30.0
 MAX_RESULTS = 100
+USER_AGENT = "art-institute-chicago-mcp-server (https://github.com/alexlin1234/chicago-art-museum-mcp-server)"
 
-# Initialize MCP server
-app = Server("art-institute-chicago")
+# Every tool here only reads from a public, third-party API.
+READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=True)
 
 
 class AICAPIError(Exception):
@@ -34,14 +39,49 @@ class AICAPIError(Exception):
     pass
 
 
+@dataclass
+class AppContext:
+    """Resources shared across all tool calls for the lifetime of the server."""
+
+    client: httpx2.AsyncClient
+
+
+@asynccontextmanager
+async def lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
+    """Open a single pooled HTTP client for the life of the server."""
+    async with httpx2.AsyncClient(
+        base_url=BASE_URL,
+        timeout=DEFAULT_TIMEOUT,
+        headers={"User-Agent": USER_AGENT, "AIC-User-Agent": USER_AGENT},
+    ) as client:
+        yield AppContext(client=client)
+
+
+# Initialize MCP server
+app = MCPServer(
+    name="art-institute-chicago",
+    title="Art Institute of Chicago",
+    version="2.0.0",
+    instructions=(
+        "Search and retrieve artworks, artists, exhibitions, and galleries from the "
+        "Art Institute of Chicago's public collection API. Use the search tools to find "
+        "IDs, then the get_* tools for full detail on a single record."
+    ),
+    website_url="https://www.artic.edu/",
+    lifespan=lifespan,
+)
+
+
 async def make_api_request(
+    client: httpx2.AsyncClient,
     endpoint: str,
-    params: Optional[dict[str, Any]] = None
+    params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Make an async request to the AIC API.
 
     Args:
+        client: HTTP client to issue the request with
         endpoint: API endpoint path (without base URL)
         params: Query parameters
 
@@ -58,20 +98,32 @@ async def make_api_request(
         params = {k: v for k, v in params.items() if v is not None}
 
     try:
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            logger.info(f"Making request to {url} with params: {params}")
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPStatusError as e:
+        logger.info(f"Making request to {url} with params: {params}")
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+    except httpx2.HTTPStatusError as e:
         logger.error(f"HTTP error {e.response.status_code}: {e.response.text}")
-        raise AICAPIError(f"API request failed: {e.response.status_code} - {e.response.text}")
-    except httpx.RequestError as e:
+        raise AICAPIError(
+            f"API request failed: {e.response.status_code} - {e.response.text}"
+        ) from e
+    except httpx2.RequestError as e:
         logger.error(f"Request error: {str(e)}")
-        raise AICAPIError(f"Failed to connect to API: {str(e)}")
+        raise AICAPIError(f"Failed to connect to API: {str(e)}") from e
     except Exception as e:
         logger.error(f"Unexpected error: {str(e)}")
-        raise AICAPIError(f"Unexpected error: {str(e)}")
+        raise AICAPIError(f"Unexpected error: {str(e)}") from e
+
+
+async def request(
+    endpoint: str,
+    params: dict[str, Any] | None = None,
+    *,
+    ctx: Context,
+) -> dict[str, Any]:
+    """Issue an API request using the server's pooled client."""
+    app_context: AppContext = ctx.request_context.lifespan_context
+    return await make_api_request(app_context.client, endpoint, params)
 
 
 def format_artwork_response(data: dict[str, Any]) -> str:
@@ -123,7 +175,6 @@ Description: {description[:300]}{'...' if len(description) > 300 else ''}
     if "pagination" in data:
         pagination = data["pagination"]
         total = pagination.get("total", 0)
-        limit = pagination.get("limit", 0)
         current_page = pagination.get("current_page", 1)
         total_pages = pagination.get("total_pages", 1)
 
@@ -246,366 +297,167 @@ Status: {status}
     return "\n---\n".join(result)
 
 
-@app.list_tools()
-async def list_tools() -> list[Tool]:
-    """List available tools for the AIC API"""
-    return [
-        Tool(
-            name="search_artworks",
-            description=(
-                "Search for artworks in the Art Institute of Chicago collection. "
-                "Returns artwork details including title, artist, date, medium, description, and images. "
-                "Supports full-text search across all artwork metadata."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query (e.g., 'Monet', 'impressionism', 'landscape')"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Number of results to return (default: 10, max: 100)",
-                        "default": 10
-                    },
-                    "page": {
-                        "type": "integer",
-                        "description": "Page number for pagination (default: 1)",
-                        "default": 1
-                    },
-                    "fields": {
-                        "type": "string",
-                        "description": "Comma-separated list of fields to return (e.g., 'title,artist_display,image_id')"
-                    }
-                },
-                "required": ["query"]
-            }
-        ),
-        Tool(
-            name="get_artwork",
-            description=(
-                "Get detailed information about a specific artwork by its ID. "
-                "Returns complete artwork metadata including dimensions, provenance, exhibition history, and high-resolution images."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "artwork_id": {
-                        "type": "integer",
-                        "description": "The unique ID of the artwork"
-                    },
-                    "fields": {
-                        "type": "string",
-                        "description": "Comma-separated list of fields to return"
-                    }
-                },
-                "required": ["artwork_id"]
-            }
-        ),
-        Tool(
-            name="search_agents",
-            description=(
-                "Search for artists, creators, and cultural agents. "
-                "Returns biographical information including birth/death dates and descriptions."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query (e.g., artist name or cultural movement)"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Number of results to return (default: 10, max: 100)",
-                        "default": 10
-                    },
-                    "page": {
-                        "type": "integer",
-                        "description": "Page number for pagination (default: 1)",
-                        "default": 1
-                    }
-                },
-                "required": ["query"]
-            }
-        ),
-        Tool(
-            name="get_agent",
-            description="Get detailed information about a specific artist or cultural agent by ID.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "agent_id": {
-                        "type": "integer",
-                        "description": "The unique ID of the agent/artist"
-                    }
-                },
-                "required": ["agent_id"]
-            }
-        ),
-        Tool(
-            name="search_exhibitions",
-            description=(
-                "Search for current, past, and upcoming exhibitions. "
-                "Returns exhibition details including dates, locations, and descriptions."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query (e.g., exhibition theme or title)"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Number of results to return (default: 10, max: 100)",
-                        "default": 10
-                    },
-                    "page": {
-                        "type": "integer",
-                        "description": "Page number for pagination (default: 1)",
-                        "default": 1
-                    }
-                },
-                "required": ["query"]
-            }
-        ),
-        Tool(
-            name="get_exhibition",
-            description="Get detailed information about a specific exhibition by ID.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "exhibition_id": {
-                        "type": "integer",
-                        "description": "The unique ID of the exhibition"
-                    }
-                },
-                "required": ["exhibition_id"]
-            }
-        ),
-        Tool(
-            name="list_galleries",
-            description=(
-                "List museum galleries with their locations and current status. "
-                "Useful for finding where artworks are displayed."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "limit": {
-                        "type": "integer",
-                        "description": "Number of results to return (default: 20, max: 100)",
-                        "default": 20
-                    },
-                    "page": {
-                        "type": "integer",
-                        "description": "Page number for pagination (default: 1)",
-                        "default": 1
-                    }
-                }
-            }
-        ),
-        Tool(
-            name="get_gallery",
-            description="Get detailed information about a specific gallery by ID.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "gallery_id": {
-                        "type": "integer",
-                        "description": "The unique ID of the gallery"
-                    }
-                },
-                "required": ["gallery_id"]
-            }
-        ),
-        Tool(
-            name="search_all",
-            description=(
-                "Search across all content types in the museum collection "
-                "(artworks, agents, exhibitions, galleries, and more). "
-                "Best for broad exploratory searches."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Number of results to return (default: 10, max: 100)",
-                        "default": 10
-                    }
-                },
-                "required": ["query"]
-            }
-        )
-    ]
+# Shared parameter types. Descriptions and constraints here become the tool's
+# JSON Schema, so the SDK validates arguments before a tool body ever runs.
+Limit = Annotated[
+    int,
+    Field(ge=1, le=MAX_RESULTS, description=f"Number of results to return (max: {MAX_RESULTS})"),
+]
+Page = Annotated[int, Field(ge=1, description="Page number for pagination")]
+Fields = Annotated[
+    str | None,
+    Field(description="Comma-separated list of fields to return (e.g., 'title,artist_display,image_id')"),
+]
 
 
-@app.call_tool()
-async def call_tool(name: str, arguments: Any) -> list[TextContent]:
-    """Handle tool calls"""
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def search_artworks(
+    ctx: Context,
+    query: Annotated[str, Field(description="Search query (e.g., 'Monet', 'impressionism', 'landscape')")],
+    limit: Limit = 10,
+    page: Page = 1,
+    fields: Fields = None,
+) -> str:
+    """
+    Search for artworks in the Art Institute of Chicago collection.
 
-    try:
-        if name == "search_artworks":
-            query = arguments.get("query")
-            limit = min(arguments.get("limit", 10), MAX_RESULTS)
-            page = arguments.get("page", 1)
-            fields = arguments.get("fields")
-
-            params = {
-                "q": query,
-                "limit": limit,
-                "page": page,
-                "fields": fields
-            }
-
-            data = await make_api_request("artworks/search", params)
-            response_text = format_artwork_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "get_artwork":
-            artwork_id = arguments.get("artwork_id")
-            fields = arguments.get("fields")
-
-            params = {"fields": fields} if fields else None
-            data = await make_api_request(f"artworks/{artwork_id}", params)
-            response_text = format_artwork_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "search_agents":
-            query = arguments.get("query")
-            limit = min(arguments.get("limit", 10), MAX_RESULTS)
-            page = arguments.get("page", 1)
-
-            params = {
-                "q": query,
-                "limit": limit,
-                "page": page
-            }
-
-            data = await make_api_request("agents/search", params)
-            response_text = format_agent_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "get_agent":
-            agent_id = arguments.get("agent_id")
-            data = await make_api_request(f"agents/{agent_id}")
-            response_text = format_agent_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "search_exhibitions":
-            query = arguments.get("query")
-            limit = min(arguments.get("limit", 10), MAX_RESULTS)
-            page = arguments.get("page", 1)
-
-            params = {
-                "q": query,
-                "limit": limit,
-                "page": page
-            }
-
-            data = await make_api_request("exhibitions/search", params)
-            response_text = format_exhibition_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "get_exhibition":
-            exhibition_id = arguments.get("exhibition_id")
-            data = await make_api_request(f"exhibitions/{exhibition_id}")
-            response_text = format_exhibition_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "list_galleries":
-            limit = min(arguments.get("limit", 20), MAX_RESULTS)
-            page = arguments.get("page", 1)
-
-            params = {
-                "limit": limit,
-                "page": page
-            }
-
-            data = await make_api_request("galleries", params)
-            response_text = format_gallery_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "get_gallery":
-            gallery_id = arguments.get("gallery_id")
-            data = await make_api_request(f"galleries/{gallery_id}")
-            response_text = format_gallery_response(data)
-
-            return [TextContent(type="text", text=response_text)]
-
-        elif name == "search_all":
-            query = arguments.get("query")
-            limit = min(arguments.get("limit", 10), MAX_RESULTS)
-
-            params = {
-                "q": query,
-                "limit": limit
-            }
-
-            data = await make_api_request("search", params)
-
-            # Format mixed results
-            if "data" not in data or not data["data"]:
-                return [TextContent(type="text", text="No results found.")]
-
-            results = []
-            for item in data["data"][:limit]:
-                api_model = item.get("api_model", "unknown")
-                title = item.get("title", "Untitled")
-                item_id = item.get("id", "Unknown")
-
-                results.append(f"**{title}** (Type: {api_model}, ID: {item_id})")
-
-            response_text = "\n".join(results)
-            if "pagination" in data:
-                total = data["pagination"].get("total", 0)
-                response_text += f"\n\nShowing {len(results)} of {total} total results"
-
-            return [TextContent(type="text", text=response_text)]
-
-        else:
-            return [TextContent(
-                type="text",
-                text=f"Unknown tool: {name}"
-            )]
-
-    except AICAPIError as e:
-        logger.error(f"API error in {name}: {str(e)}")
-        return [TextContent(
-            type="text",
-            text=f"Error: {str(e)}"
-        )]
-    except Exception as e:
-        logger.error(f"Unexpected error in {name}: {str(e)}")
-        return [TextContent(
-            type="text",
-            text=f"Unexpected error: {str(e)}"
-        )]
+    Returns artwork details including title, artist, date, medium, description, and images.
+    Supports full-text search across all artwork metadata.
+    """
+    data = await request("artworks/search", {"q": query, "limit": limit, "page": page, "fields": fields}, ctx=ctx)
+    return format_artwork_response(data)
 
 
-async def main():
-    """Run the MCP server"""
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-        await app.run(
-            read_stream,
-            write_stream,
-            app.create_initialization_options()
-        )
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def get_artwork(
+    ctx: Context,
+    artwork_id: Annotated[int, Field(description="The unique ID of the artwork")],
+    fields: Fields = None,
+) -> str:
+    """
+    Get detailed information about a specific artwork by its ID.
+
+    Returns complete artwork metadata including dimensions, provenance, exhibition
+    history, and high-resolution images.
+    """
+    data = await request(f"artworks/{artwork_id}", {"fields": fields} if fields else None, ctx=ctx)
+    return format_artwork_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def search_agents(
+    ctx: Context,
+    query: Annotated[str, Field(description="Search query (e.g., artist name or cultural movement)")],
+    limit: Limit = 10,
+    page: Page = 1,
+) -> str:
+    """
+    Search for artists, creators, and cultural agents.
+
+    Returns biographical information including birth/death dates and descriptions.
+    """
+    data = await request("agents/search", {"q": query, "limit": limit, "page": page}, ctx=ctx)
+    return format_agent_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def get_agent(
+    ctx: Context,
+    agent_id: Annotated[int, Field(description="The unique ID of the agent/artist")],
+) -> str:
+    """Get detailed information about a specific artist or cultural agent by ID."""
+    data = await request(f"agents/{agent_id}", ctx=ctx)
+    return format_agent_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def search_exhibitions(
+    ctx: Context,
+    query: Annotated[str, Field(description="Search query (e.g., exhibition theme or title)")],
+    limit: Limit = 10,
+    page: Page = 1,
+) -> str:
+    """
+    Search for current, past, and upcoming exhibitions.
+
+    Returns exhibition details including dates, locations, and descriptions.
+    """
+    data = await request("exhibitions/search", {"q": query, "limit": limit, "page": page}, ctx=ctx)
+    return format_exhibition_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def get_exhibition(
+    ctx: Context,
+    exhibition_id: Annotated[int, Field(description="The unique ID of the exhibition")],
+) -> str:
+    """Get detailed information about a specific exhibition by ID."""
+    data = await request(f"exhibitions/{exhibition_id}", ctx=ctx)
+    return format_exhibition_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def list_galleries(
+    ctx: Context,
+    limit: Limit = 20,
+    page: Page = 1,
+) -> str:
+    """
+    List museum galleries with their locations and current status.
+
+    Useful for finding where artworks are displayed.
+    """
+    data = await request("galleries", {"limit": limit, "page": page}, ctx=ctx)
+    return format_gallery_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def get_gallery(
+    ctx: Context,
+    gallery_id: Annotated[int, Field(description="The unique ID of the gallery")],
+) -> str:
+    """Get detailed information about a specific gallery by ID."""
+    data = await request(f"galleries/{gallery_id}", ctx=ctx)
+    return format_gallery_response(data)
+
+
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def search_all(
+    ctx: Context,
+    query: Annotated[str, Field(description="Search query")],
+    limit: Limit = 10,
+) -> str:
+    """
+    Search across all content types in the museum collection
+    (artworks, agents, exhibitions, galleries, and more).
+
+    Best for broad exploratory searches.
+    """
+    data = await request("search", {"q": query, "limit": limit}, ctx=ctx)
+
+    if "data" not in data or not data["data"]:
+        return "No results found."
+
+    results = []
+    for item in data["data"][:limit]:
+        api_model = item.get("api_model", "unknown")
+        title = item.get("title", "Untitled")
+        item_id = item.get("id", "Unknown")
+
+        results.append(f"**{title}** (Type: {api_model}, ID: {item_id})")
+
+    response_text = "\n".join(results)
+    if "pagination" in data:
+        total = data["pagination"].get("total", 0)
+        response_text += f"\n\nShowing {len(results)} of {total} total results"
+
+    return response_text
+
+
+def main() -> None:
+    """Run the MCP server over stdio."""
+    app.run("stdio")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

@@ -2,6 +2,8 @@
 
 A Model Context Protocol (MCP) server that provides access to the [Art Institute of Chicago's public API](https://api.artic.edu/docs/). This server enables AI assistants like Claude to search and retrieve information about artworks, artists, exhibitions, galleries, and more from one of the world's premier art museums.
 
+Built on the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) v2.
+
 ## Features
 
 - **Artwork Search**: Search the museum's extensive collection with full-text queries
@@ -100,6 +102,11 @@ Search across all content types (artworks, agents, exhibitions, etc.).
 - Python 3.10 or higher
 - [Claude Desktop](https://claude.ai/download) or another MCP-compatible client
 - pip (Python package manager)
+
+Dependencies (installed automatically by `pip install -e .`):
+
+- `mcp>=2.0.0` — MCP Python SDK v2
+- `httpx2>=2.5.0` — HTTP client (the SDK v2 ships with `httpx2`, so no separate HTTP stack is needed)
 
 ### Setup Steps
 
@@ -286,6 +293,32 @@ pip install -e .
 
 ## Development
 
+### Architecture
+
+The server is a single module (`server.py`) built on the SDK v2 `MCPServer` API:
+
+- Each tool is a plain `async def` decorated with `@app.tool()`. Names, descriptions, and
+  JSON Schemas are derived from the function name, docstring, and type annotations, so
+  there is no hand-written schema to keep in sync with the implementation.
+- Argument validation (types, required fields, `limit` bounds) happens in the SDK before
+  a tool body runs; invalid calls return an error result instead of reaching the API.
+- All tools are marked read-only via `ToolAnnotations`, letting clients treat them as safe
+  to call without confirmation.
+- A single `httpx2.AsyncClient` is opened by the server's `lifespan` and reused by every
+  tool call via connection pooling, rather than a new client per request.
+- Tools return plain text (`structured_output=False`), matching the previous output format.
+
+### Upgrading from v1
+
+v1 of this server targeted MCP Python SDK v1 (`mcp.server.Server` with `list_tools`/
+`call_tool` handlers). The tool names, parameters, and text output are unchanged in v2 —
+only the SDK the server is built on changed — so no client configuration needs to be
+updated beyond reinstalling dependencies:
+
+```bash
+pip install -e . --upgrade
+```
+
 ### Running Tests
 
 Install development dependencies:
@@ -322,7 +355,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - Data provided by the [Art Institute of Chicago](https://www.artic.edu/) via their public API
 - Built using the [Model Context Protocol](https://modelcontextprotocol.io/)
-- Powered by the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+- Powered by the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) v2
 
 ## Support
 

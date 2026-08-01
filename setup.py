@@ -10,7 +10,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="chicago-art-museum-mcp-server",
-    version="1.0.0",
+    version="2.0.0",
     author="Art Institute of Chicago MCP Contributors",
     description="MCP server for the Art Institute of Chicago API",
     long_description=long_description,
@@ -31,8 +31,8 @@ setup(
     ],
     python_requires=">=3.10",
     install_requires=[
-        "mcp>=1.1.2",
-        "httpx>=0.27.0",
+        "mcp>=2.0.0",
+        "httpx2>=2.5.0",
     ],
     extras_require={
         "dev": [

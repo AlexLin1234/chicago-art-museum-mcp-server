@@ -95,36 +95,32 @@ async def search_artworks(
 
 ### Adding a New Tool
 
-1. **Define the tool** in the `list_tools()` function:
+1. **Write the tool function** and decorate it with `@app.tool()`. The SDK derives the
+   tool's name from the function name, its description from the docstring, and its JSON
+   Schema from the type annotations — there is no separate schema to keep in sync:
 
 ```python
-Tool(
-    name="your_new_tool",
-    description="Clear description of what this tool does",
-    inputSchema={
-        "type": "object",
-        "properties": {
-            "param1": {
-                "type": "string",
-                "description": "Description of param1"
-            }
-        },
-        "required": ["param1"]
-    }
-)
+@app.tool(structured_output=False, annotations=READ_ONLY)
+async def your_new_tool(
+    ctx: Context,
+    param1: Annotated[str, Field(description="Description of param1")],
+    limit: Limit = 10,
+) -> str:
+    """Clear description of what this tool does."""
+    data = await request("endpoint", {"param": param1, "limit": limit}, ctx=ctx)
+    return format_your_data(data)
 ```
 
-2. **Implement the handler** in the `call_tool()` function:
+Notes:
+- `ctx: Context` is injected by the SDK and is not exposed as a tool parameter. Pass it
+  to `request()` so the call reuses the server's pooled HTTP client.
+- Reuse the shared `Limit`, `Page`, and `Fields` annotations for common parameters.
+- `structured_output=False` keeps the tool returning plain text. Drop it (and annotate a
+  Pydantic model or `TypedDict` return type) if the tool should return structured JSON.
+- Use `annotations=READ_ONLY` for tools that only read from the API.
+- Raise `AICAPIError` on failure; the SDK turns it into an error tool result.
 
-```python
-elif name == "your_new_tool":
-    param1 = arguments.get("param1")
-    data = await make_api_request("endpoint", {"param": param1})
-    response_text = format_response(data)
-    return [TextContent(type="text", text=response_text)]
-```
-
-3. **Add a formatter function** if needed:
+2. **Add a formatter function** if needed:
 
 ```python
 def format_your_data(data: dict[str, Any]) -> str:
@@ -133,7 +129,7 @@ def format_your_data(data: dict[str, Any]) -> str:
     pass
 ```
 
-4. **Update documentation**:
+3. **Update documentation**:
    - Add tool description to README.md
    - Add usage examples to EXAMPLES.md
    - Update QUICKSTART.md if relevant
@@ -251,7 +247,7 @@ What actually happens
 **Environment**
 - OS: [e.g., Windows 11]
 - Python version: [e.g., 3.11.5]
-- MCP SDK version: [e.g., 1.1.2]
+- MCP SDK version: [e.g., 2.0.0]
 
 **Error Messages**
 ```

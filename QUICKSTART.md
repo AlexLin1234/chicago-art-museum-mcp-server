@@ -103,6 +103,13 @@ Make sure you installed dependencies:
 pip install -e .
 ```
 
+### `ImportError` / `No module named 'mcp.server.fastmcp'` after upgrading
+
+This server requires MCP Python SDK v2. If you previously installed v1, upgrade:
+```bash
+pip install -e . --upgrade
+```
+
 ### Server doesn't appear in Claude
 
 1. Check the path in your config file is correct

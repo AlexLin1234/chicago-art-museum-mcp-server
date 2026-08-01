@@ -8,7 +8,10 @@ the full MCP server.
 
 import asyncio
 import sys
-from server import make_api_request, format_artwork_response
+
+import httpx2
+
+from server import BASE_URL, DEFAULT_TIMEOUT, USER_AGENT, make_api_request
 
 
 async def test_api_connection():
@@ -17,37 +20,42 @@ async def test_api_connection():
     print("-" * 60)
 
     try:
-        # Test 1: Search for artworks
-        print("\n1. Testing artwork search...")
-        data = await make_api_request("artworks/search", {"q": "Monet", "limit": 3})
-        print("✓ Artwork search successful")
-        print(f"  Found {data.get('pagination', {}).get('total', 0)} total results")
+        async with httpx2.AsyncClient(
+            base_url=BASE_URL,
+            timeout=DEFAULT_TIMEOUT,
+            headers={"User-Agent": USER_AGENT, "AIC-User-Agent": USER_AGENT},
+        ) as client:
+            # Test 1: Search for artworks
+            print("\n1. Testing artwork search...")
+            data = await make_api_request(client, "artworks/search", {"q": "Monet", "limit": 3})
+            print("✓ Artwork search successful")
+            print(f"  Found {data.get('pagination', {}).get('total', 0)} total results")
 
-        # Test 2: Get specific artwork
-        print("\n2. Testing artwork retrieval...")
-        # Get the first artwork ID from search results
-        if data.get("data") and len(data["data"]) > 0:
-            artwork_id = data["data"][0].get("id")
-            artwork_data = await make_api_request(f"artworks/{artwork_id}")
-            print(f"✓ Successfully retrieved artwork: {artwork_data.get('data', {}).get('title', 'Unknown')}")
+            # Test 2: Get specific artwork
+            print("\n2. Testing artwork retrieval...")
+            # Get the first artwork ID from search results
+            if data.get("data") and len(data["data"]) > 0:
+                artwork_id = data["data"][0].get("id")
+                artwork_data = await make_api_request(client, f"artworks/{artwork_id}")
+                print(f"✓ Successfully retrieved artwork: {artwork_data.get('data', {}).get('title', 'Unknown')}")
 
-        # Test 3: Search for agents
-        print("\n3. Testing agent search...")
-        agent_data = await make_api_request("agents/search", {"q": "Picasso", "limit": 1})
-        print("✓ Agent search successful")
-        print(f"  Found {agent_data.get('pagination', {}).get('total', 0)} total results")
+            # Test 3: Search for agents
+            print("\n3. Testing agent search...")
+            agent_data = await make_api_request(client, "agents/search", {"q": "Picasso", "limit": 1})
+            print("✓ Agent search successful")
+            print(f"  Found {agent_data.get('pagination', {}).get('total', 0)} total results")
 
-        # Test 4: List galleries
-        print("\n4. Testing gallery listing...")
-        gallery_data = await make_api_request("galleries", {"limit": 5})
-        print("✓ Gallery listing successful")
-        print(f"  Found {gallery_data.get('pagination', {}).get('total', 0)} total galleries")
+            # Test 4: List galleries
+            print("\n4. Testing gallery listing...")
+            gallery_data = await make_api_request(client, "galleries", {"limit": 5})
+            print("✓ Gallery listing successful")
+            print(f"  Found {gallery_data.get('pagination', {}).get('total', 0)} total galleries")
 
-        # Test 5: Search exhibitions
-        print("\n5. Testing exhibition search...")
-        exhibition_data = await make_api_request("exhibitions/search", {"q": "impressionism", "limit": 1})
-        print("✓ Exhibition search successful")
-        print(f"  Found {exhibition_data.get('pagination', {}).get('total', 0)} total results")
+            # Test 5: Search exhibitions
+            print("\n5. Testing exhibition search...")
+            exhibition_data = await make_api_request(client, "exhibitions/search", {"q": "impressionism", "limit": 1})
+            print("✓ Exhibition search successful")
+            print(f"  Found {exhibition_data.get('pagination', {}).get('total', 0)} total results")
 
         print("\n" + "=" * 60)
         print("✓ All tests passed successfully!")
